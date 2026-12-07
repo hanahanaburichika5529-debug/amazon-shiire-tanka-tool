@@ -808,7 +808,13 @@ function parseAmazonOrderEmail(rawInput) {
     if (cards.length === 1) return cards[0];
     const amount = cards.reduce((sum, c) => sum + (inferIsUnitPrice(c, c.orderTotal) ? c.price * c.quantity : c.price), 0);
     const quantity = cards.reduce((sum, c) => sum + c.quantity, 0);
-    return { ...cards[0], price: amount, quantity, isUnitPrice: false };
+    // cards: 合算前のカード単位の明細。保存済みの行が合算前の1枚分だけ(例: 数量2と数量1に
+    // 分かれた片方)のとき、Apps Script版の手動の修復(repairPlaceholderRecords)がカード単位で
+    // 照合するために持つ(Apps Script版と出力を揃えるためWebツール側にも持たせている)。
+    return {
+      ...cards[0], price: amount, quantity, isUnitPrice: false,
+      cards: cards.map((c) => ({ quantity: c.quantity, price: c.price, orderTotal: c.orderTotal })),
+    };
   });
 
   // 単一商品の注文で、商品欄に表示される価格(カタログ価格)と実際の請求合計が

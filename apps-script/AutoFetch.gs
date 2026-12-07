@@ -44,6 +44,7 @@ const SPREADSHEET_ID = "";
 const GMAIL_QUERY = "from:amazon.co.jp 発送"; // Webツールの初期値と同じ。必要に応じて書き換えてよい
 const MAX_MESSAGES_PER_RUN = 200; // 1回の実行での上限(実行時間・Gmail APIクォータの暴走防止)
 const MAX_BROKEN_ORDER_LOOKUPS = 20; // 商品名が壊れた行の注文番号を個別に検索する上限(1回の実行あたり)
+const MAX_REPAIR_ORDER_LOOKUPS = 20; // 手動の修復(repairPlaceholderRecords)で注文番号を個別に検索する上限(1回の実行あたり)
 
 /* ============================================================
  * メイン処理
@@ -360,6 +361,7 @@ function readExistingRecords_(sheet) {
       name: r[1] || "",
       asin: r[2] || "",
       quantity: parseFloat(r[3]) || 0,
+      unitPrice: parseFloat(r[4]) || 0,
       amount: parseFloat(r[5]) || 0,
       orderNumber: r[7] || "",
       rowNumber: idx + 2, // シート上の実際の行番号(2行目から始まるため+2)
@@ -436,6 +438,219 @@ function setupDailyTrigger() {
     .atHour(6)
     .create();
   autoFetchPurchaseRecords(); // 設定確認を兼ねて、その場で1回実行しておく
+}
+
+/* ============================================================
+ * 手動の修復: 商品名が仮の名前(プレースホルダ)の行・ASINが空欄の行の補完
+ * ============================================================ */
+
+/**
+ * 【手動実行専用・日次トリガーには登録しない】
+ * シートの既存記録のうち、商品名が仮の名前(「商品名を確認してください」)の行と、
+ * 商品名は入っているがASINが空欄の行について、その注文番号でGmailを直接検索し、
+ * 注文メールの明細から商品名・ASINを補完する。
+ *
+ * 通常の自動取得は直近200件のメールしか見ないため、古い注文の行は通常実行では直らない。
+ * また、壊れた行の個別検索(findBrokenRecordOrders_)は商品名がHTMLの断片の行だけが
+ * 対象で、仮の名前の行は対象外。そのためこの関数で補完する。
+ *
+ * やること: 対象行のB列(商品名)・C列(ASIN)の空欄/仮の名前だけを埋める。
+ * やらないこと: 行の追加・削除・統合、数量・単価・金額・日付・取得元の変更、
+ * すでに入っている商品名・ASINの上書き。
+ */
+function repairPlaceholderRecords() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (e) {
+    Logger.log("他の実行が進行中のため、今回はスキップしました。");
+    return;
+  }
+  try {
+    return repairPlaceholderRecords_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** parseAmazonOrderEmail_が商品名を特定できなかったときの仮の名前か(括弧の有無は問わない)。 */
+function isPlaceholderName_(name) {
+  return /^[(（]?\s*商品名を確認してください\s*[)）]?$/.test(String(name || "").trim());
+}
+
+/** 補完の対象行: 商品名が仮の名前の行(placeholder)、商品名は正常でASINだけ空欄の行(asin)。 */
+function findRepairTargets_(records) {
+  const targets = [];
+  records.forEach((r) => {
+    if (isPlaceholderName_(r.name)) targets.push({ rec: r, kind: "placeholder" });
+    else if (r.name && !r.asin && !isHtmlFragment_(r.name)) targets.push({ rec: r, kind: "asin" });
+  });
+  return targets;
+}
+
+function describeRecord_(rec) {
+  return "注文 " + (rec.orderNumber || "(なし)") + " / 数量" + rec.quantity + " / 単価" + rec.unitPrice + " / 金額" + rec.amount + " (" + rec.rowNumber + "行目)";
+}
+
+function sameNumber_(a, b) {
+  return Math.abs(a - b) < 1;
+}
+
+/**
+ * 注文番号でGmailを検索し、その注文の明細の候補(数量・単価・金額つき)を返す。
+ * 1通に同じ商品の複数のカードが載っているメールは、合算した明細に加えて、カード単位の
+ * 明細も候補にする(保存済みの行が合算前の1枚分だけのことがあるため)。
+ * 金額の計算は保存時(buildRow_)と同じ。キャンセルのメールがあれば cancelled を立てる。
+ */
+function fetchOrderCandidates_(orderNumber) {
+  const threads = GmailApp.search("from:amazon.co.jp \"" + orderNumber + "\"", 0, 10);
+  const results = [];
+  let errorCount = 0;
+  threads.forEach((t) => {
+    t.getMessages().forEach((m) => {
+      try {
+        results.push(parseMessageForAuto_(m));
+      } catch (e) {
+        errorCount++;
+        Logger.log("メッセージ処理エラー (" + m.getId() + "): " + e.message);
+      }
+    });
+  });
+
+  const cancelled = results.some((r) => r.cancelledOrderNumber === orderNumber);
+  const entries = [];
+  results.forEach((r) => {
+    if (r.skipped || !r.parsed) return;
+    const priority = r.classification === "safe" ? 1 : 2; // neutral(注文確認)を優先
+    r.parsed.items.forEach((item) => {
+      if ((item.orderNumber || r.parsed.orderNumber) !== orderNumber) return;
+      const orderTotal = item.orderTotal !== undefined ? item.orderTotal : r.parsed.orderTotal;
+      const add = (src) => {
+        const row = buildRow_(src, { orderNumber: orderNumber, orderTotal: orderTotal }, r.dateStr);
+        entries.push({ name: item.name, asin: item.asin || "", quantity: row[3], unitPrice: row[4], amount: row[5], priority: priority });
+      };
+      add(item);
+      (item.cards || []).forEach((c) => add({ name: item.name, asin: item.asin, price: c.price, quantity: c.quantity }));
+    });
+  });
+  return { cancelled: cancelled, entries: entries, messageCount: results.length, errorCount: errorCount };
+}
+
+/**
+ * 対象行1件について、注文メールの候補から補完内容を決める。変更しない場合は reason を返す。
+ * 数量・単価・金額が一致する候補のうち、最も優先度の高いメール(注文確認 > 配送状況)の
+ * 商品名・ASINがすべて同一のときだけ補完する。
+ */
+function decideRepair_(target, records, found) {
+  const rec = target.rec;
+  const sameAmounts = (e) => sameNumber_(e.quantity, rec.quantity) && sameNumber_(e.unitPrice, rec.unitPrice) && sameNumber_(e.amount, rec.amount);
+  let matches = found.entries.filter(sameAmounts);
+  if (target.kind === "asin") {
+    matches = matches.filter((e) => isSameOrderItem_(rec, rec.orderNumber, { name: e.name, asin: "" }));
+  }
+  if (matches.length === 0) return { reason: "数量・単価・金額が一致する明細が注文メールに無い" };
+
+  const topPriority = Math.max.apply(null, matches.map((e) => e.priority));
+  const tier = matches.filter((e) => e.priority === topPriority);
+  const distinct = [];
+  tier.forEach((e) => {
+    if (!distinct.some((d) => d.name === e.name && d.asin === e.asin)) distinct.push(e);
+  });
+  if (distinct.length !== 1) {
+    return { reason: "候補が割れて特定できない(" + distinct.map((d) => (d.asin || "ASINなし") + "/" + d.name.slice(0, 20)).join(" | ") + ")" };
+  }
+  const chosen = distinct[0];
+
+  if (target.kind === "placeholder" && (isPlaceholderName_(chosen.name) || isHtmlFragment_(chosen.name) || !chosen.name)) {
+    return { reason: "注文メールの解析結果にも商品名が無い" };
+  }
+  if (target.kind === "asin" && !chosen.asin) return { reason: "注文メールの解析結果にASINが無い" };
+
+  // 同じ内容(注文・数量・単価・金額)の明細の数より、対応する行の方が多いときは、
+  // 重複行の可能性があり、どの行を補完すべきか決められない。
+  const sameSignature = (r) => r.orderNumber === rec.orderNumber && sameNumber_(r.quantity, rec.quantity) && sameNumber_(r.unitPrice, rec.unitPrice) && sameNumber_(r.amount, rec.amount);
+  // 明細1件に対応する行: 対象行自身・同じ種類の別の対象行・同じ商品としてすでに保存済みの行。
+  const rowsForCard = records.filter((r) => sameSignature(r) && (
+    r.rowNumber === rec.rowNumber
+    || findRepairTargets_([r]).some((t) => t.kind === target.kind)
+    || (r.asin ? r.asin === chosen.asin : isSameOrderItem_(r, rec.orderNumber, { name: chosen.name, asin: "" }))
+  ));
+  if (rowsForCard.length > tier.length) {
+    return { reason: "同じ内容の行が" + rowsForCard.length + "行あり、注文メールの明細(" + tier.length + "件)より多い(重複行の可能性)" };
+  }
+  return { name: target.kind === "placeholder" ? chosen.name : rec.name, asin: chosen.asin || rec.asin };
+}
+
+function repairPlaceholderRecords_() {
+  const sheet = getOrCreateSheet_();
+  const records = readExistingRecords_(sheet);
+  const targets = findRepairTargets_(records);
+  const placeholderCount = targets.filter((t) => t.kind === "placeholder").length;
+  const asinCount = targets.length - placeholderCount;
+  const summary = { targets: targets.length, placeholderTargets: placeholderCount, asinTargets: asinCount, filled: 0, skipped: 0, filledRows: [], details: [], verification: null };
+  const note = (line) => { summary.details.push(line); Logger.log(line); };
+  const skip = (t, reason) => { summary.skipped++; note("[スキップ] " + describeRecord_(t.rec) + ": " + reason); };
+
+  const lastRow = sheet.getLastRow();
+  const width = SHEET_HEADER.length;
+  const snapshot = (lastRow >= 1 ? sheet.getRange(1, 1, lastRow, width).getValues() : []).map((row) => row.map((v) => JSON.stringify(v)));
+
+  // 検索する注文番号(行の並び順・重複なし)。上限を超えた分は今回は処理せず、次回に回す。
+  const orders = [];
+  targets.forEach((t) => { if (t.rec.orderNumber && orders.indexOf(t.rec.orderNumber) < 0) orders.push(t.rec.orderNumber); });
+  const lookupOrders = orders.slice(0, MAX_REPAIR_ORDER_LOOKUPS);
+  const foundByOrder = {};
+  lookupOrders.forEach((o) => {
+    try {
+      foundByOrder[o] = fetchOrderCandidates_(o);
+    } catch (e) {
+      foundByOrder[o] = { error: e.message };
+    }
+  });
+
+  const allowedChanges = {}; // "行番号:列番号" -> true (補完した列だけ変更を許す)
+  targets.forEach((t) => {
+    const rec = t.rec;
+    if (!rec.orderNumber) { skip(t, "注文番号が無く、メールを検索できない"); return; }
+    const found = foundByOrder[rec.orderNumber];
+    if (!found) { skip(t, "注文番号の検索上限(" + MAX_REPAIR_ORDER_LOOKUPS + "件)を超えたため今回は対象外(もう一度実行すると続きを処理します)"); return; }
+    if (found.error) { skip(t, "メールの検索に失敗した(" + found.error + ")"); return; }
+    if (found.cancelled) { skip(t, "この注文のキャンセルのメールがある(行は変更しない)"); return; }
+    if (found.entries.length === 0) { skip(t, "この注文のメールが見つからない(" + found.messageCount + "通を確認)"); return; }
+
+    const decision = decideRepair_(t, records, found);
+    if (decision.reason) { skip(t, decision.reason); return; }
+
+    // 書き込む直前に、同じ内容の行であることを読み直して確認する(行番号はずれ得るため)。
+    const cur = sheet.getRange(rec.rowNumber, 1, 1, width).getValues()[0];
+    if ((cur[7] || "") !== rec.orderNumber || (parseFloat(cur[3]) || 0) !== rec.quantity || String(cur[1] || "") !== rec.name || String(cur[2] || "") !== rec.asin) {
+      skip(t, "読み取り後に行の内容が変わっていた(変更しない)");
+      return;
+    }
+    sheet.getRange(rec.rowNumber, 2, 1, 2).setValues([[decision.name, decision.asin]]);
+    allowedChanges[rec.rowNumber + ":2"] = true;
+    allowedChanges[rec.rowNumber + ":3"] = true;
+    summary.filled++;
+    summary.filledRows.push({ rowNumber: rec.rowNumber, name: decision.name, asin: decision.asin });
+    note("[補完] " + describeRecord_(rec) + ": 商品名「" + decision.name + "」 / ASIN " + (decision.asin || "(なし)") + (t.kind === "asin" ? "(ASINのみ補完)" : ""));
+  });
+
+  // 検証: 行数が変わっておらず、補完した行のB・C列以外が1セルも変わっていないこと。
+  const afterLastRow = sheet.getLastRow();
+  const after = (afterLastRow >= 1 ? sheet.getRange(1, 1, afterLastRow, width).getValues() : []).map((row) => row.map((v) => JSON.stringify(v)));
+  let unexpected = 0;
+  for (let i = 0; i < Math.max(snapshot.length, after.length); i++) {
+    for (let j = 0; j < width; j++) {
+      const a = snapshot[i] ? snapshot[i][j] : undefined;
+      const b = after[i] ? after[i][j] : undefined;
+      if (a !== b && !allowedChanges[(i + 1) + ":" + (j + 1)]) unexpected++;
+    }
+  }
+  summary.verification = { rowsBefore: snapshot.length, rowsAfter: after.length, unexpectedChanges: unexpected };
+
+  Logger.log("対象 " + summary.targets + "件(商品名が仮の名前: " + placeholderCount + "件 / ASINのみ空欄: " + asinCount + "件)・補完 " + summary.filled + "件・スキップ " + summary.skipped + "件");
+  Logger.log("検証: 行数 " + snapshot.length + "→" + after.length + "、補完した行のB・C列以外で変わったセル " + unexpected + "件" + (unexpected === 0 && snapshot.length === after.length ? "(問題なし)" : " ⚠ 要確認"));
+  return summary;
 }
 
 /* ============================================================
@@ -735,7 +950,12 @@ function parseAmazonOrderEmail_(rawInput) {
     if (cards.length === 1) return cards[0];
     const amount = cards.reduce((sum, c) => sum + (inferIsUnitPrice_(c, c.orderTotal) ? c.price * c.quantity : c.price), 0);
     const quantity = cards.reduce((sum, c) => sum + c.quantity, 0);
-    return Object.assign({}, cards[0], { price: amount, quantity: quantity, isUnitPrice: false });
+    // cards: 合算前のカード単位の明細。保存済みの行が合算前の1枚分だけ(例: 数量2と数量1に
+    // 分かれた片方)のとき、手動の修復(repairPlaceholderRecords)がカード単位で照合するために持つ。
+    return Object.assign({}, cards[0], {
+      price: amount, quantity: quantity, isUnitPrice: false,
+      cards: cards.map((c) => ({ quantity: c.quantity, price: c.price, orderTotal: c.orderTotal })),
+    });
   });
 
   // 単一商品の注文で、商品欄のカタログ価格と実際の請求合計が大きく異なる場合
