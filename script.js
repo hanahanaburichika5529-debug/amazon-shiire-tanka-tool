@@ -1919,21 +1919,50 @@ async function deletePurchaseRecords(records) {
   }
 }
 
+/** 商品名が、メール解析で商品名を特定できなかったときの仮の名前か(括弧の有無は問わない)。 */
+function isPlaceholderName(name) {
+  return /^[(（]?\s*商品名を確認してください\s*[)）]?$/.test(String(name || "").trim());
+}
+
 /**
- * 注文番号+商品(ASIN優先、無ければ商品名)が同じ記録が2件以上あるものを
- * 重複候補としてグルーピングする。同一注文について「発送済み」
- * 「配達中」等、複数のメールから別々に保存されてしまったケースを
- * 検出するためのもの。注文番号が無い記録は判定材料がないため対象外。
+ * 重複判定のための「同一性」キー。注文番号・ASIN(無ければ商品名)・数量・単価・金額の5項目が
+ * 全て同じ記録は、同じキーになる。数値は小数第2位までで比べる(1円の違いも別物として扱う)。
+ * 判定できない記録(注文番号が無い、またはASINも無く商品名が仮の名前・HTMLの断片で商品を
+ * 特定できない)は null を返し、重複判定の対象にしない。
+ */
+function duplicateSignature(r) {
+  if (!r.orderNumber) return null;
+  if (!r.asin && (!r.name || isPlaceholderName(r.name) || isHtmlFragment(r.name))) return null;
+  const n = (x) => Math.round((Number(x) || 0) * 100);
+  return [r.orderNumber, r.asin || r.name, n(r.quantity), n(r.unitPrice), n(r.amount)].join("|");
+}
+
+/**
+ * 重複の定義: 注文番号・ASIN・数量・単価・金額の5項目が全て同じ記録同士だけが重複。
+ * 同じ注文・同じ商品でも、数量や金額が違う行(同じ商品の複数の明細・分納など)は、別の
+ * 明細なので重複ではない(例: 数量2・¥66,000の行と数量1・¥33,000の行は両方残す)。
+ *
+ * (変更前の定義: 注文番号+商品(ASIN優先、無ければ商品名)が同じ記録が2件以上あれば重複。
+ *  数量・単価・金額は見ていなかったため、正しい明細の行まで重複として整理されてしまっていた。)
+ * 発送済み・配達中など複数のメールから同じ内容が二重に保存されたケースを検出するためのもの。
+ * 注文番号が無い記録は判定材料がないため対象外。
  */
 function findDuplicateRecords(records) {
   const groups = new Map();
   records.forEach((r) => {
-    if (!r.orderNumber) return;
-    const key = r.orderNumber + "|" + (r.asin || r.name);
+    const key = duplicateSignature(r);
+    if (key === null) return;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
   });
   return Array.from(groups.values()).filter((g) => g.length > 1);
+}
+
+/** グループ内の全ての記録が、上記の5項目で同一であること(自動整理の直前の再確認用)。 */
+function isTrueDuplicateGroup(group) {
+  if (!group || group.length < 2) return false;
+  const first = duplicateSignature(group[0]);
+  return first !== null && group.every((r) => duplicateSignature(r) === first);
 }
 
 async function fetchPurchaseRecords(token, email, forceRefresh) {
@@ -2239,6 +2268,7 @@ async function runDuplicateCheck() {
 
 function renderDuplicateList(groups) {
   currentDuplicateGroups = groups;
+  hideAutoResolvePreview();
   const el = $("duplicateList");
   $("autoResolveDuplicatesBtn").hidden = groups.length === 0;
   if (groups.length === 0) { el.innerHTML = ""; return; }
@@ -2266,28 +2296,93 @@ function renderDuplicateList(groups) {
 }
 
 /**
- * 重複グループが大量にある場合(自動取得の二重実行等)、1件ずつ「これだけ残す」を
- * 押すのは非現実的なため、全グループについて行番号が最も若い(＝最初に保存された)
- * 1件だけを自動的に残し、残りをまとめて削除する。重複は注文番号+商品で判定済み
- * （findDuplicateRecords）のため、グループ内のどれを残しても内容は同じ。
+ * 「すべて自動で1件に整理する」の整理計画。重複グループ(5項目が全て同じ記録の集まり)ごとに、
+ * 行番号が最も若い(＝最初に保存された)1件を残し、残りを削除対象にする。グループ内は5項目が
+ * 全て同じなので、どれを残しても内容は同じ。5項目が同一でないグループは、念のため対象に入れない。
  */
-async function autoResolveAllDuplicates() {
-  if (currentDuplicateGroups.length === 0) return;
-  const toDelete = [];
-  currentDuplicateGroups.forEach((group) => {
+function planAutoResolve(groups) {
+  return groups.filter(isTrueDuplicateGroup).map((group) => {
     const sorted = [...group].sort((a, b) => a.rowNumber - b.rowNumber);
-    sorted.slice(1).forEach((r) => toDelete.push(r));
+    return { keep: sorted[0], remove: sorted.slice(1), signature: duplicateSignature(sorted[0]) };
   });
-  if (!confirm(`${currentDuplicateGroups.length}件の重複グループについて、それぞれ最初の1件だけ残し、残り${toDelete.length}件をまとめて削除します。\nよろしいですか？（元に戻せません）`)) return;
-  const btn = $("autoResolveDuplicatesBtn");
+}
+
+let pendingAutoResolvePlan = null;
+
+function hideAutoResolvePreview() {
+  pendingAutoResolvePlan = null;
+  const el = $("duplicatePreview");
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+}
+
+/**
+ * 自動整理は、いきなり削除せず、まず削除する行の一覧(注文番号・数量・単価・金額など)を
+ * 画面に出して確認してもらう。実際の削除は「この内容で削除する」を押してから。
+ */
+function previewAutoResolve() {
+  const plan = planAutoResolve(currentDuplicateGroups);
+  if (plan.length === 0) {
+    $("duplicateStatus").textContent = "自動で整理できる重複はありません。";
+    return;
+  }
+  pendingAutoResolvePlan = plan;
+  const removeCount = plan.reduce((n, p) => n + p.remove.length, 0);
+  const rows = plan.map((p) => p.remove.map((r) => `
+    <tr>
+      <td>${escapeHtml(r.orderNumber)}</td>
+      <td>${escapeHtml(r.name)}${r.asin ? `<br><small>${escapeHtml(r.asin)}</small>` : ""}</td>
+      <td>${r.quantity}</td>
+      <td>${yen(r.unitPrice)}</td>
+      <td>${yen(r.amount)}</td>
+      <td>${escapeHtml(r.date)}</td>
+      <td>${escapeHtml(r.email)}<br><small>${r.rowNumber}行目 → 残す行: ${p.keep.rowNumber}行目</small></td>
+    </tr>`).join("")).join("");
+  const el = $("duplicatePreview");
+  el.hidden = false;
+  el.innerHTML = `
+    <p class="hint" style="margin:0 0 6px;"><strong>次の${removeCount}行を削除します</strong>
+      （重複グループ${plan.length}件。各グループで最初に保存された1行は残します。元に戻せません）</p>
+    <div class="table-scroll">
+      <table class="record-breakdown-table">
+        <thead><tr><th>注文番号</th><th>商品</th><th>数量</th><th>単価</th><th>金額</th><th>日付</th><th>アカウント・行</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn--primary" id="confirmAutoResolveBtn">この内容で削除する</button>
+      <button type="button" class="btn" id="cancelAutoResolveBtn">やめる</button>
+    </div>`;
+  $("confirmAutoResolveBtn").addEventListener("click", executeAutoResolve);
+  $("cancelAutoResolveBtn").addEventListener("click", hideAutoResolvePreview);
+}
+
+async function executeAutoResolve() {
+  const plan = pendingAutoResolvePlan;
+  if (!plan || plan.length === 0) return;
+  const toDelete = plan.flatMap((p) => p.remove);
+  if (!confirm(`${plan.length}件の重複グループから、${toDelete.length}件の行を削除します。\n注文番号・ASIN・数量・単価・金額が全て同じ行だけが対象です。よろしいですか？\n（元に戻せません）`)) return;
+  const btn = $("confirmAutoResolveBtn");
   btn.disabled = true;
   try {
+    // プレビューの後にシートが変わっていると行番号がずれて別の行を消しかねないため、直前に読み直して、
+    // 残す行・削除する行の全てがプレビュー時点と同じ内容であることを確認する。違えば何も削除しない。
+    const fresh = await fetchAllAccountsPurchaseRecords(true);
+    const byRow = new Map(fresh.map((r) => [r.email + "#" + r.rowNumber, r]));
+    const changed = plan.some((p) => [p.keep, ...p.remove].some((r) => {
+      const f = byRow.get(r.email + "#" + r.rowNumber);
+      return !f || duplicateSignature(f) !== p.signature;
+    }));
+    if (changed) {
+      hideAutoResolvePreview();
+      $("duplicateStatus").textContent = "確認後に記録の内容が変わっていたため、何も削除しませんでした。もう一度「重複の可能性がある記録を確認」から始めてください。";
+      return;
+    }
     await deletePurchaseRecords(toDelete);
     await runDuplicateCheck();
+    $("duplicateStatus").textContent += ` ${toDelete.length}件の行を削除しました。`;
     await runPeriodAggregation(true);
   } catch (err) {
     alert("削除に失敗しました: " + err.message);
-  } finally {
     btn.disabled = false;
   }
 }
@@ -2410,7 +2505,7 @@ function attachPeriodEvents() {
   });
 
   $("checkDuplicatesBtn").addEventListener("click", runDuplicateCheck);
-  $("autoResolveDuplicatesBtn").addEventListener("click", autoResolveAllDuplicates);
+  $("autoResolveDuplicatesBtn").addEventListener("click", previewAutoResolve);
   $("deleteAllRecordsBtn").addEventListener("click", deleteAllRecords);
   $("duplicateList").addEventListener("click", async (e) => {
     const btn = e.target.closest('button[data-action="keep-only"]');

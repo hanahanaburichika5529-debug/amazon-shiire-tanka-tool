@@ -355,11 +355,13 @@
 
     <div style="margin-top:20px;border-top:1px solid var(--border);padding-top:16px;">
       <h3>重複記録のチェック</h3>
-      <p class="hint">同じ注文が「発送済み」「配達中」等、複数のメールから重複して保存されていないか確認します（全期間・連携済みの全アカウントが対象）。</p>
+      <p class="hint">同じ注文が「発送済み」「配達中」等、複数のメールから重複して保存されていないか確認します（全期間・連携済みの全アカウントが対象）。
+        重複とみなすのは、<strong>注文番号・ASIN・数量・単価・金額が全て同じ記録だけ</strong>です。同じ注文・同じ商品でも、数量や金額が違う行（複数の明細・分納など）は別の明細として扱い、重複にしません。</p>
       <button type="button" id="checkDuplicatesBtn" class="btn">重複の可能性がある記録を確認</button>
       <button type="button" id="autoResolveDuplicatesBtn" class="btn btn--primary" hidden>すべて自動で1件に整理する</button>
       <p class="hint" id="duplicateStatus"></p>
       <div id="duplicateList"></div>
+      <div id="duplicatePreview" hidden style="margin-top:14px;padding:10px;background:var(--bg);border-radius:8px;"></div>
     </div>
 
     <div style="margin-top:20px;border-top:1px solid var(--red);padding-top:16px;">
