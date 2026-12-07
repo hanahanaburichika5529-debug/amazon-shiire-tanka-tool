@@ -587,17 +587,40 @@ function repairPlaceholderRecords_() {
   const targets = findRepairTargets_(records);
   const placeholderCount = targets.filter((t) => t.kind === "placeholder").length;
   const asinCount = targets.length - placeholderCount;
-  const summary = { targets: targets.length, placeholderTargets: placeholderCount, asinTargets: asinCount, filled: 0, skipped: 0, filledRows: [], details: [], verification: null };
+  const summary = {
+    targets: targets.length, placeholderTargets: placeholderCount, asinTargets: asinCount, filled: 0, skipped: 0,
+    skippedOverLimit: 0, // 検索上限に達して今回は対象外になった行
+    skippedUnresolved: 0, // 検索したが特定できずスキップした行
+    skippedNoOrder: 0, // 注文番号が無く検索できなかった行
+    unresolvedOrders: {}, // 注文番号 -> 特定できなかった理由の一覧(恒常的に解決できない注文を見分けるため)
+    filledRows: [], details: [], verification: null,
+  };
   const note = (line) => { summary.details.push(line); Logger.log(line); };
-  const skip = (t, reason) => { summary.skipped++; note("[スキップ] " + describeRecord_(t.rec) + ": " + reason); };
+  // category: "limit"(上限で対象外) / "noorder"(注文番号なし) / 未指定(検索したが特定できなかった)
+  const skip = (t, reason, category) => {
+    summary.skipped++;
+    note("[スキップ] " + describeRecord_(t.rec) + ": " + reason);
+    if (category === "limit") { summary.skippedOverLimit++; return; }
+    if (category === "noorder") { summary.skippedNoOrder++; return; }
+    summary.skippedUnresolved++;
+    const label = reason.replace(/[（(].*$/, "").trim();
+    (summary.unresolvedOrders[t.rec.orderNumber] = summary.unresolvedOrders[t.rec.orderNumber] || []).push(label);
+  };
 
   const lastRow = sheet.getLastRow();
   const width = SHEET_HEADER.length;
   const snapshot = (lastRow >= 1 ? sheet.getRange(1, 1, lastRow, width).getValues() : []).map((row) => row.map((v) => JSON.stringify(v)));
 
-  // 検索する注文番号(行の並び順・重複なし)。上限を超えた分は今回は処理せず、次回に回す。
+  // 検索する注文番号(重複なし)。1回の検索上限(20件)の枠は、商品名が仮の名前の行を含む注文を
+  // 最優先で使い、その後にASINのみ空欄の行の注文を使う(各グループ内はシートの行の並び順)。
+  // 解決できない古い注文が毎回枠を使い切って、後ろにある重要な行まで処理が届かなくなるのを防ぐ。
+  // 上限を超えた分は今回は処理せず、次回に回す。
   const orders = [];
-  targets.forEach((t) => { if (t.rec.orderNumber && orders.indexOf(t.rec.orderNumber) < 0) orders.push(t.rec.orderNumber); });
+  ["placeholder", "asin"].forEach((kind) => {
+    targets.forEach((t) => {
+      if (t.kind === kind && t.rec.orderNumber && orders.indexOf(t.rec.orderNumber) < 0) orders.push(t.rec.orderNumber);
+    });
+  });
   const lookupOrders = orders.slice(0, MAX_REPAIR_ORDER_LOOKUPS);
   const foundByOrder = {};
   lookupOrders.forEach((o) => {
@@ -611,9 +634,9 @@ function repairPlaceholderRecords_() {
   const allowedChanges = {}; // "行番号:列番号" -> true (補完した列だけ変更を許す)
   targets.forEach((t) => {
     const rec = t.rec;
-    if (!rec.orderNumber) { skip(t, "注文番号が無く、メールを検索できない"); return; }
+    if (!rec.orderNumber) { skip(t, "注文番号が無く、メールを検索できない", "noorder"); return; }
     const found = foundByOrder[rec.orderNumber];
-    if (!found) { skip(t, "注文番号の検索上限(" + MAX_REPAIR_ORDER_LOOKUPS + "件)を超えたため今回は対象外(もう一度実行すると続きを処理します)"); return; }
+    if (!found) { skip(t, "注文番号の検索上限(" + MAX_REPAIR_ORDER_LOOKUPS + "件)を超えたため今回は対象外(もう一度実行すると続きを処理します)", "limit"); return; }
     if (found.error) { skip(t, "メールの検索に失敗した(" + found.error + ")"); return; }
     if (found.cancelled) { skip(t, "この注文のキャンセルのメールがある(行は変更しない)"); return; }
     if (found.entries.length === 0) { skip(t, "この注文のメールが見つからない(" + found.messageCount + "通を確認)"); return; }
@@ -649,6 +672,13 @@ function repairPlaceholderRecords_() {
   summary.verification = { rowsBefore: snapshot.length, rowsAfter: after.length, unexpectedChanges: unexpected };
 
   Logger.log("対象 " + summary.targets + "件(商品名が仮の名前: " + placeholderCount + "件 / ASINのみ空欄: " + asinCount + "件)・補完 " + summary.filled + "件・スキップ " + summary.skipped + "件");
+  Logger.log("スキップの内訳: 上限到達で今回は対象外 " + summary.skippedOverLimit + "件 / 検索したが特定できずスキップ " + summary.skippedUnresolved + "件 / 注文番号が無く検索できず " + summary.skippedNoOrder + "件");
+  // 検索したが特定できなかった注文(次に詰まったとき、恒常的に解決できない注文を見分けるため)
+  Object.keys(summary.unresolvedOrders).forEach((o) => {
+    const counts = {};
+    summary.unresolvedOrders[o].forEach((label) => { counts[label] = (counts[label] || 0) + 1; });
+    Logger.log("[未解決の注文] 注文 " + o + ": " + Object.keys(counts).map((l) => l + "×" + counts[l]).join(" / "));
+  });
   Logger.log("検証: 行数 " + snapshot.length + "→" + after.length + "、補完した行のB・C列以外で変わったセル " + unexpected + "件" + (unexpected === 0 && snapshot.length === after.length ? "(問題なし)" : " ⚠ 要確認"));
   return summary;
 }
