@@ -361,3 +361,12 @@ body {
 #stockTable th { white-space: nowrap; }
 #stockTable td:nth-child(10) .btn { white-space: nowrap; }
 #stockTable tr.stock-preview-row input[type="date"] { width: auto; }
+
+/* 注文履歴CSVの取り込み: 見出しを縦に折らず、狭い画面では表を横スクロールさせる */
+#orderCsvCard .record-breakdown-table th { white-space: nowrap; }
+#orderCsvCard .record-breakdown-table td { vertical-align: top; }
+#orderCsvCard .record-breakdown-table td:first-child, #orderCsvCard .record-breakdown-table td:nth-child(2) { white-space: nowrap; }
+#orderCsvCard .record-breakdown-table td:last-child { min-width: 170px; }
+#orderCsvCard #orderCsvSummary { table-layout: fixed; }
+#orderCsvCard #orderCsvSummary th { white-space: normal; width: 45%; min-width: 0; }
+#orderCsvCard #orderCsvSummary td { white-space: normal; min-width: 0; }

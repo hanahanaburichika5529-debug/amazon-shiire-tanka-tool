@@ -1052,6 +1052,7 @@ function renderAccountSwitcher() {
     <button type="button" class="btn account-chip${email === currentAccountEmail ? " is-active" : ""}" data-action="switch-account" data-email="${escapeHtml(email)}">${email === currentAccountEmail ? "✓ " : ""}${escapeHtml(email)}</button>
   `).join("") + `<button type="button" class="btn account-chip" data-action="add-account">+ 別のアカウントを追加</button>`;
   renderBulkHistory(currentAccountEmail);
+  renderOrderCsvAccount();
 }
 
 /**
@@ -1965,14 +1966,9 @@ function isTrueDuplicateGroup(group) {
   return first !== null && group.every((r) => duplicateSignature(r) === first);
 }
 
-async function fetchPurchaseRecords(token, email, forceRefresh) {
-  if (cachedRecordsByEmail[email] && !forceRefresh) return cachedRecordsByEmail[email];
-  const sheetId = await ensurePurchaseSheet(token, email);
-  const res = await googleFetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(SHEET_TAB + "!A2:H100000")}`, {}, token);
-  const json = await res.json();
-  if (!res.ok) throw new Error((json.error && json.error.message) || "読み込みに失敗しました");
-  const rows = json.values || [];
-  const records = rows
+/** シートの生の行(A2:H)から、記録の配列を作る。rowNumberは生の行の位置(A2始まりなので+2)。 */
+function recordsFromRawRows(rows, email) {
+  return rows
     .map((r, idx) => ({
       date: r[0] || "",
       name: r[1] || "",
@@ -1986,6 +1982,20 @@ async function fetchPurchaseRecords(token, email, forceRefresh) {
       rowNumber: idx + 2, // シート上の実際の行番号(A2から始まるため+2)。削除(行の物理削除)に必要。
     }))
     .filter((r) => r.date);
+}
+
+/** シートの記録を、加工せずに生の行(A2:H)のまま読む。 */
+async function fetchRawSheetRows(token, email) {
+  const sheetId = await ensurePurchaseSheet(token, email);
+  const res = await googleFetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(SHEET_TAB + "!A2:H100000")}`, {}, token);
+  const json = await res.json();
+  if (!res.ok) throw new Error((json.error && json.error.message) || "読み込みに失敗しました");
+  return json.values || [];
+}
+
+async function fetchPurchaseRecords(token, email, forceRefresh) {
+  if (cachedRecordsByEmail[email] && !forceRefresh) return cachedRecordsByEmail[email];
+  const records = recordsFromRawRows(await fetchRawSheetRows(token, email), email);
   cachedRecordsByEmail[email] = records;
   return records;
 }
@@ -3283,6 +3293,487 @@ function attachStockEvents() {
   });
 }
 
+/* ---------------- 注文履歴CSV(Amazon公式 Order_History.csv)の取り込み ----------------
+ * 手元のCSVファイルを読み、連携中のアカウントの仕入れ記録と突き合わせる(Amazon側の操作はしない)。
+ * ・補完: ASIN空欄の行のASIN、商品名が空欄/仮の名前の行の商品名だけを、確認のうえ書き込む(B・C列のみ)
+ * ・食い違い・未登録: 一覧で報告するだけで、シートの値は変更しない(行の追加・削除もしない)
+ * ・金額(Total Amount)は割引・ポイント適用後の支払額で単価×数量と一致しないため、判定には使わず参考表示のみ
+ */
+
+const OH_REQUIRED_COLUMNS = ["ASIN", "Order Date", "Order ID", "Order Status", "Original Quantity", "Product Name", "Total Amount", "Unit Price"];
+const OH_LOG_KEY = "ppcalc_orderCsvLog";
+const OH_DISPLAY_LIMIT = 200; // 画面に並べる行数の上限(全件はCSVでダウンロードできる)
+
+/** "33,000" のようなカンマ区切りの金額・数量を数値にする。空・不正は0。 */
+function ohMoney(v) {
+  const n = parseFloat(String(v == null ? "" : v).replace(/[,\s"¥￥]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** 日付(ミリ秒)を日本時間の年月・年月日にする。 */
+function ohMonthJst(ms) { return Number.isFinite(ms) ? new Date(ms + 9 * 3600000).toISOString().slice(0, 7) : "(日付不明)"; }
+function ohDateJst(ms) { return Number.isFinite(ms) ? new Date(ms + 9 * 3600000).toISOString().slice(0, 10) : ""; }
+
+/** Order Status を closed(確定) / cancelled / unconfirmed(Authorized・保留) / other に分ける。 */
+function ohStatusKind(status) {
+  const t = String(status || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (t === "closed") return "closed";
+  if (t === "cancelled" || t === "canceled") return "cancelled";
+  if (t === "authorized" || t === "on hold pending payment") return "unconfirmed";
+  return "other";
+}
+
+/** parseCsvTextの結果(行の配列)から、注文履歴の明細行の配列を作る。必要な列が無ければ例外。 */
+function ohParseOrderHistory(rows) {
+  if (!rows || rows.length === 0) throw new Error("CSVが空です。");
+  const idx = csvColumnIndexes(rows[0], OH_REQUIRED_COLUMNS, "注文履歴CSV");
+  const out = [];
+  rows.slice(1).forEach((r) => {
+    const orderId = String(r[idx["Order ID"]] || "").trim();
+    if (!orderId) return;
+    out.push({
+      orderId,
+      asin: String(r[idx["ASIN"]] || "").trim(),
+      dateMs: Date.parse(String(r[idx["Order Date"]] || "").trim()), // 例: 2026-09-11T14:35:31.879Z
+      status: String(r[idx["Order Status"]] || "").trim(),
+      kind: ohStatusKind(r[idx["Order Status"]]),
+      qty: ohMoney(r[idx["Original Quantity"]]), // Cancelledの行は0になる
+      name: String(r[idx["Product Name"]] || "").trim(),
+      totalAmount: ohMoney(r[idx["Total Amount"]]), // 割引・ポイント適用後の支払額(参考)
+      unitPrice: ohMoney(r[idx["Unit Price"]]), // 1個あたりの単価(公式値。再計算しない)
+    });
+  });
+  return out;
+}
+
+/**
+ * CSVの明細(csvRows)と、連携中アカウントのシートの記録(records)を突き合わせる。純粋な関数。
+ * - CSVは Closed だけを正データとし、「注文番号+ASIN」で束ねて数量は合計する(分割発送で同じASINが複数行になるため)。
+ *   Cancelled は補完に使わない。Authorized/保留は未確定として件数だけ数える。
+ * - 補完: シートのASIN空欄の行は、CSVのClosed行と「注文番号+数量+単価」で突き合わせ、候補のASINが1つに
+ *   定まる場合だけ補完候補にする(割れる場合は食い違いへ)。商品名が空欄/仮の名前の行は商品名を補完候補にする。
+ * - 食い違い: 数量・単価が違う明細(diff) / CSVではキャンセルなのにシートに行がある(cancelled) /
+ *   シートにあるのにCSV(Closed)に無い(missing)。値は変更しない。
+ * - 未登録: CSV(Closed)にあるのにシートに無い明細。同じ注文にASIN空欄の未突合の行がある場合は断定できないので「要確認」。
+ */
+function ohAnalyze(csvRows, records) {
+  const unitKey = (u) => Math.round(u * 100);
+  const closedGroups = new Map(); // "注文|ASIN" -> 束ねたClosed明細
+  const closedGroupsByOrder = new Map();
+  const closedRowsByOrder = new Map();
+  const cancelledKeys = new Set(), cancelledOrders = new Set();
+  const unconfirmedKeys = new Set(), unconfirmedOrders = new Set();
+  const csvOrders = new Set();
+  const counts = { total: csvRows.length, closed: 0, cancelled: 0, unconfirmed: 0, other: 0 };
+  let minMs = Infinity, maxMs = -Infinity;
+  const pushTo = (map, k, v) => { if (!map.has(k)) map.set(k, []); map.get(k).push(v); };
+
+  csvRows.forEach((r) => {
+    csvOrders.add(r.orderId);
+    if (Number.isFinite(r.dateMs)) { minMs = Math.min(minMs, r.dateMs); maxMs = Math.max(maxMs, r.dateMs); }
+    const key = r.orderId + "|" + r.asin;
+    if (r.kind === "closed") {
+      counts.closed++;
+      let g = closedGroups.get(key);
+      if (!g) {
+        g = { key, orderId: r.orderId, asin: r.asin, qty: 0, units: [], total: 0, name: "", rows: 0, dateMs: NaN };
+        closedGroups.set(key, g);
+        pushTo(closedGroupsByOrder, r.orderId, g);
+      }
+      g.qty += r.qty; g.total += r.totalAmount; g.rows++;
+      if (!g.units.some((u) => unitKey(u) === unitKey(r.unitPrice))) g.units.push(r.unitPrice);
+      if (!g.name && r.name) g.name = r.name;
+      if (Number.isFinite(r.dateMs) && (!Number.isFinite(g.dateMs) || r.dateMs < g.dateMs)) g.dateMs = r.dateMs;
+      pushTo(closedRowsByOrder, r.orderId, r);
+    } else if (r.kind === "cancelled") {
+      counts.cancelled++; cancelledKeys.add(key); cancelledOrders.add(r.orderId);
+    } else if (r.kind === "unconfirmed") {
+      counts.unconfirmed++; unconfirmedKeys.add(key); unconfirmedOrders.add(r.orderId);
+    } else {
+      counts.other++;
+    }
+  });
+
+  const sheetRows = records.filter((r) => r.orderNumber); // 注文番号の無い行は突き合わせられない
+  const unitMatches = (units, u) => units.some((x) => Math.abs(x - u) < 1);
+  const blankName = (n) => !String(n || "").trim() || isPlaceholderName(n);
+  const matchedKeys = new Set();
+  const plan = new Map(); // 行番号 -> 補完候補
+  const diff = [], cancelled = [], missing = [];
+
+  const addPlan = (rec, patch) => {
+    const p = plan.get(rec.rowNumber) || {
+      rowNumber: rec.rowNumber, orderNumber: rec.orderNumber, quantity: rec.quantity, unitPrice: rec.unitPrice,
+      curName: rec.name, curAsin: rec.asin, newName: rec.name, newAsin: rec.asin, fills: [],
+    };
+    if (patch.asin && !p.fills.includes("asin")) { p.newAsin = patch.asin; p.fills.push("asin"); }
+    if (patch.name && !p.fills.includes("name")) { p.newName = patch.name; p.fills.push("name"); }
+    plan.set(rec.rowNumber, p);
+  };
+  const base = (rec) => ({ rowNumber: rec.rowNumber, orderNumber: rec.orderNumber, asin: rec.asin, name: rec.name, quantity: rec.quantity, unitPrice: rec.unitPrice, amount: rec.amount, date: rec.date });
+  const outOfRange = (rec) => Number.isFinite(minMs) && Date.parse(rec.date + "T00:00:00+09:00") < minMs;
+
+  /** CSVのClosed明細に対応が無い行を、キャンセル(cancelled)かCSVに無い(missing)かに分ける。 */
+  const reportAbsent = (rec, extraReason) => {
+    const order = rec.orderNumber;
+    const hasClosed = closedRowsByOrder.has(order);
+    if (rec.asin && cancelledKeys.has(order + "|" + rec.asin)) { cancelled.push({ ...base(rec), reason: "CSVではこの商品はキャンセル(Cancelled)です" }); return; }
+    if (!hasClosed && cancelledOrders.has(order)) { cancelled.push({ ...base(rec), reason: "CSVではこの注文はキャンセル(Cancelled)です" }); return; }
+    let reason;
+    if (extraReason) reason = extraReason;
+    else if (rec.asin && unconfirmedKeys.has(order + "|" + rec.asin)) reason = "CSVでは未確定(Authorized・保留)の注文です";
+    else if (!hasClosed && unconfirmedOrders.has(order)) reason = "CSVでは未確定(Authorized・保留)の注文です";
+    else if (hasClosed) reason = rec.asin ? "この注文のCSV(Closed)に、この商品(ASIN)が無い" : "数量・単価が一致するCSV(Closed)の明細が無い";
+    else if (!csvOrders.has(order)) reason = outOfRange(rec) ? "CSVの期間より前の注文です(期間外の可能性)" : "この注文がCSVに無い";
+    else reason = "CSV(Closed)に無い";
+    missing.push({ ...base(rec), reason });
+  };
+
+  // --- ASINが入っている行: 注文番号+ASINで束ねて、CSV(Closed)の同じ束と数量・単価を比べる
+  const sheetByKey = new Map();
+  sheetRows.filter((r) => r.asin).forEach((r) => pushTo(sheetByKey, r.orderNumber + "|" + r.asin, r));
+  sheetByKey.forEach((rows, key) => {
+    const g = closedGroups.get(key);
+    if (!g) { rows.forEach((r) => reportAbsent(r)); return; }
+    matchedKeys.add(key);
+    const sheetQty = rows.reduce((n, r) => n + r.quantity, 0);
+    const sheetUnits = [];
+    rows.forEach((r) => { if (!sheetUnits.some((u) => unitKey(u) === unitKey(r.unitPrice))) sheetUnits.push(r.unitPrice); });
+    const qtyOk = Math.abs(sheetQty - g.qty) < 1e-6;
+    const unitOk = sheetUnits.every((u) => unitMatches(g.units, u));
+    if (!qtyOk || !unitOk) {
+      diff.push({
+        orderNumber: rows[0].orderNumber, asin: rows[0].asin, name: rows[0].name, rowNumbers: rows.map((r) => r.rowNumber),
+        sheetQty, csvQty: g.qty, sheetUnits, csvUnits: g.units,
+        sheetAmount: rows.reduce((n, r) => n + r.amount, 0), csvTotal: g.total, // 金額は参考表示のみ(判定に使わない)
+        qtyOk, unitOk,
+      });
+    }
+    // 商品名が空欄・仮の名前の行は、CSVの商品名を補完候補にする
+    if (g.name) rows.forEach((r) => { if (blankName(r.name)) addPlan(r, { name: g.name }); });
+  });
+
+  // --- ASINが空欄の行: 注文番号+数量+単価でCSV(Closed)と突き合わせ、候補のASINが1つに定まるときだけ補完候補
+  const blankRows = sheetRows.filter((r) => !r.asin);
+  const sigOf = (r) => r.orderNumber + "|" + Math.round(r.quantity * 1000) + "|" + Math.round(r.unitPrice);
+  const blankBySig = new Map();
+  blankRows.forEach((r) => pushTo(blankBySig, sigOf(r), r));
+  const unresolvedBlankOrders = new Set();
+  blankRows.forEach((r) => {
+    const cand = new Map(); // ASIN -> { rowMatches, viaGroup }
+    const note = (asin, viaGroup) => {
+      const c = cand.get(asin) || { rowMatches: 0, viaGroup: false };
+      if (viaGroup) c.viaGroup = true; else c.rowMatches++;
+      cand.set(asin, c);
+    };
+    (closedRowsByOrder.get(r.orderNumber) || []).forEach((cr) => {
+      if (Math.abs(cr.qty - r.quantity) < 1e-6 && Math.abs(cr.unitPrice - r.unitPrice) < 1) note(cr.asin, false);
+    });
+    (closedGroupsByOrder.get(r.orderNumber) || []).forEach((g) => {
+      if (g.rows > 1 && Math.abs(g.qty - r.quantity) < 1e-6 && unitMatches(g.units, r.unitPrice)) note(g.asin, true); // 分割行の合計と一致
+    });
+    const asins = Array.from(cand.keys());
+    if (asins.length === 0) { unresolvedBlankOrders.add(r.orderNumber); reportAbsent(r); return; }
+    if (asins.length > 1) {
+      unresolvedBlankOrders.add(r.orderNumber);
+      reportAbsent(r, "候補が割れて特定できないため補完しません(候補のASIN: " + asins.join(", ") + ")");
+      return;
+    }
+    const asin = asins[0];
+    const c = cand.get(asin);
+    const available = Math.max(c.rowMatches, c.viaGroup ? 1 : 0);
+    if (blankBySig.get(sigOf(r)).length > available) {
+      unresolvedBlankOrders.add(r.orderNumber);
+      reportAbsent(r, "同じ内容(注文・数量・単価)の行が、CSVの明細より多いため補完しません");
+      return;
+    }
+    const g = closedGroups.get(r.orderNumber + "|" + asin);
+    matchedKeys.add(r.orderNumber + "|" + asin);
+    addPlan(r, { asin, name: blankName(r.name) && g && g.name ? g.name : "" });
+  });
+
+  // --- 未登録: CSV(Closed)にあるのにシートに無い明細
+  const unregistered = [], uncertain = [];
+  closedGroups.forEach((g) => {
+    if (matchedKeys.has(g.key)) return;
+    const item = { orderId: g.orderId, asin: g.asin, name: g.name, qty: g.qty, unitPrice: g.units[0] || 0, total: g.total, dateMs: g.dateMs, month: ohMonthJst(g.dateMs) };
+    (unresolvedBlankOrders.has(g.orderId) ? uncertain : unregistered).push(item);
+  });
+  const monthMap = new Map();
+  [["unregistered", unregistered], ["uncertain", uncertain]].forEach(([k, list]) => list.forEach((it) => {
+    const m = monthMap.get(it.month) || { month: it.month, unregistered: 0, uncertain: 0 };
+    m[k]++; monthMap.set(it.month, m);
+  }));
+  const monthly = Array.from(monthMap.values()).sort((a, b) => (a.month < b.month ? -1 : 1));
+
+  const sheetOrderSet = new Set(sheetRows.map((r) => r.orderNumber));
+  let ordersInCommon = 0;
+  sheetOrderSet.forEach((o) => { if (csvOrders.has(o)) ordersInCommon++; });
+  const planList = Array.from(plan.values()).filter((p) => p.fills.length > 0).sort((a, b) => a.rowNumber - b.rowNumber);
+
+  return {
+    csv: { ...counts, closedGroups: closedGroups.size, minMs: Number.isFinite(minMs) ? minMs : null, maxMs: Number.isFinite(maxMs) ? maxMs : null },
+    sheet: { rows: records.length, withOrder: sheetRows.length },
+    matched: matchedKeys.size,
+    ordersInCommon,
+    blocked: matchedKeys.size === 0,
+    plan: planList, diff, cancelled, missing, unregistered, uncertain, monthly,
+    discrepancyCount: diff.length + cancelled.length + missing.length,
+  };
+}
+
+/** 値の配列(rows)をCSV文字列にする(Excelで文字化けしないようBOM付き・CRLF)。 */
+function ohToCsv(columns, rows) {
+  const esc = (v) => {
+    const t = String(v == null ? "" : v);
+    return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  };
+  return "﻿" + [columns, ...rows].map((r) => r.map(esc).join(",")).join("\r\n") + "\r\n";
+}
+
+function ohDownload(filename, text) {
+  const blob = new Blob([text], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function ohUnregisteredCsv(an) {
+  const rows = [...an.unregistered.map((x) => ["未登録", x]), ...an.uncertain.map((x) => ["要確認(同じ注文にASIN空欄の行あり)", x])]
+    .sort((a, b) => (a[1].dateMs || 0) - (b[1].dateMs || 0))
+    .map(([label, x]) => [label, ohDateJst(x.dateMs), x.month, x.orderId, x.asin, x.name, x.qty, x.unitPrice, x.total]);
+  return ohToCsv(["判定", "注文日(日本時間)", "年月", "注文番号", "ASIN", "商品名", "数量(合計)", "単価", "支払額(参考・割引後)"], rows);
+}
+
+function ohDiscrepancyCsv(an) {
+  const rows = [
+    ...an.diff.map((d) => ["数量・単価の違い", d.rowNumbers.join(" "), d.orderNumber, d.asin, d.name, "シート数量" + d.sheetQty + " / CSV数量" + d.csvQty + " / シート単価" + d.sheetUnits.join("・") + " / CSV単価" + d.csvUnits.join("・"), d.sheetAmount, d.csvTotal]),
+    ...an.cancelled.map((d) => ["CSVではキャンセル", d.rowNumber, d.orderNumber, d.asin, d.name, d.reason, d.amount, ""]),
+    ...an.missing.map((d) => ["CSV(Closed)に無い", d.rowNumber, d.orderNumber, d.asin, d.name, d.reason, d.amount, ""]),
+  ];
+  return ohToCsv(["種類", "シートの行", "注文番号", "ASIN", "商品名", "内容", "シートの金額(参考)", "CSVの支払額(参考)"], rows);
+}
+
+function ohLoadLog() {
+  try { return JSON.parse(localStorage.getItem(OH_LOG_KEY)) || []; } catch (e) { return []; }
+}
+function ohAddLog(entry) {
+  const list = ohLoadLog();
+  list.unshift(entry);
+  try { localStorage.setItem(OH_LOG_KEY, JSON.stringify(list.slice(0, 30))); } catch (e) { /* 保存できなくても動作には影響しない */ }
+}
+
+let ohState = null; // { email, fileName, analysis, raw(解析時のシートの生の行) }
+
+function renderOrderCsvAccount() {
+  const el = $("orderCsvAccount");
+  if (!el) return;
+  if (ohState && ohState.email !== currentAccountEmail) {
+    ohState = null;
+    $("orderCsvResult").innerHTML = "";
+    $("orderCsvStatus").textContent = "";
+  }
+  el.innerHTML = currentAccountEmail
+    ? `連携中のアカウント: <strong>${escapeHtml(currentAccountEmail)}</strong> ― <strong>このアカウントの注文履歴CSVを選んでください。</strong>`
+    : "先に上の「Googleと連携する」でアカウントを連携してください。";
+  $("orderCsvInput").disabled = !currentAccountEmail;
+}
+
+async function runOrderCsvAnalysis(file) {
+  if (!googleAccessToken || !currentAccountEmail) { alert("先に「Googleと連携する」を行ってください。"); return; }
+  const token = googleAccessToken, email = currentAccountEmail;
+  $("orderCsvStatus").textContent = "CSVを読み込んでいます…";
+  $("orderCsvResult").innerHTML = "";
+  ohState = null;
+  try {
+    const csvRows = ohParseOrderHistory(parseCsvText(decodeCsvBytes(await file.arrayBuffer())));
+    const raw = await fetchRawSheetRows(token, email);
+    const records = recordsFromRawRows(raw, email);
+    const an = ohAnalyze(csvRows, records);
+    ohState = { email, fileName: file.name, analysis: an, raw, csvRows, execMessage: "" };
+    ohAddLog({
+      type: "突合", at: new Date().toISOString(), email, file: file.name,
+      csvClosedRows: an.csv.closed, csvClosedGroups: an.csv.closedGroups, matched: an.matched, planned: an.plan.length,
+      discrepancies: an.discrepancyCount, unregistered: an.unregistered.length, uncertain: an.uncertain.length, unconfirmed: an.csv.unconfirmed,
+      sheetRowsBefore: raw.length, sheetRowsAfter: raw.length,
+    });
+    $("orderCsvStatus").textContent = `${file.name} を読み込みました。`;
+    renderOrderCsvResult();
+  } catch (e) {
+    $("orderCsvStatus").textContent = "エラー: " + e.message;
+  }
+}
+
+function ohPeriodText(an) {
+  return an.csv.minMs === null ? "" : `${ohDateJst(an.csv.minMs)} 〜 ${ohDateJst(an.csv.maxMs)}`;
+}
+
+function ohTable(headers, rowsHtml, total, limit) {
+  if (total === 0) return `<p class="hint">なし</p>`;
+  return `<div class="table-scroll"><table class="record-breakdown-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+    + (total > limit ? `<p class="hint">先頭の${limit}件を表示しています(全${total}件はCSVでダウンロードできます)。</p>` : "");
+}
+
+function renderOrderCsvResult() {
+  const el = $("orderCsvResult");
+  if (!ohState) { el.innerHTML = ""; return; }
+  const an = ohState.analysis;
+  const lim = OH_DISPLAY_LIMIT;
+  const e = escapeHtml;
+
+  const banner = an.blocked
+    ? `<div class="warning-item is-error"><strong>アカウントが違うCSVの可能性があります。</strong>
+        CSVのClosed明細とシートの記録が1件も突き合わせられませんでした（注文番号が一致した件数: ${an.ordersInCommon}件）。
+        連携中のアカウント（${e(ohState.email)}）のCSVか確認してください。補完は実行できません。</div>`
+    : "";
+
+  const summary = `
+    <div class="table-scroll"><table class="record-breakdown-table" id="orderCsvSummary"><tbody>
+      <tr><th>CSVの期間</th><td>${e(ohPeriodText(an))}（全${an.csv.total}行）</td></tr>
+      <tr><th>CSVのClosed明細（注文+ASINで束ねた件数 / 行数）</th><td id="ohClosedGroups">${an.csv.closedGroups}件 / ${an.csv.closed}行</td></tr>
+      <tr><th>突合できた件数</th><td id="ohMatched">${an.matched}件</td></tr>
+      <tr><th>補完候補</th><td id="ohPlanned">${an.plan.length}件</td></tr>
+      <tr><th>食い違い</th><td id="ohDiscrepancies">${an.discrepancyCount}件（数量・単価の違い ${an.diff.length} / CSVではキャンセル ${an.cancelled.length} / CSVに無い ${an.missing.length}）</td></tr>
+      <tr><th>未登録（CSVにあってシートに無い）</th><td id="ohUnregistered">${an.unregistered.length}件${an.uncertain.length ? `（ほかに要確認 ${an.uncertain.length}件）` : ""}</td></tr>
+      <tr><th>未確定（Authorized・保留）／ キャンセル(Cancelled)</th><td id="ohUnconfirmed">${an.csv.unconfirmed}件（補完には使いません） ／ ${an.csv.cancelled}行</td></tr>
+      <tr><th>シートの行数</th><td id="ohSheetRows">${ohState.raw.length}行</td></tr>
+    </tbody></table></div>`;
+
+  const plan = an.plan.length === 0 ? `<p class="hint">補完できる行はありません。</p>` : ohTable(
+    ["シートの行", "注文番号", "数量", "単価", "ASIN", "商品名"],
+    an.plan.slice(0, lim).map((p) => `<tr data-plan-row="${p.rowNumber}">
+        <td>${p.rowNumber}行目</td><td>${e(p.orderNumber)}</td><td>${p.quantity}</td><td>${yen(p.unitPrice)}</td>
+        <td>${p.fills.includes("asin") ? `<strong>${e(p.newAsin)}</strong>（空欄→補完）` : e(p.curAsin)}</td>
+        <td>${p.fills.includes("name") ? `<strong>${e(p.newName)}</strong><br><small>現在: ${e(p.curName || "(空欄)")}</small>` : e(p.curName)}</td>
+      </tr>`).join(""), an.plan.length, lim);
+  const executeBtn = !an.blocked && an.plan.length > 0
+    ? `<button type="button" class="btn btn--primary" id="orderCsvExecuteBtn" data-action="oh-execute">補完を実行する（${an.plan.length}件・商品名とASINだけ書き込みます）</button>`
+    : "";
+
+  const diffHtml = ohTable(
+    ["シートの行", "注文番号", "商品", "数量(シート→CSV)", "単価(シート→CSV)", "金額(参考)"],
+    an.diff.slice(0, lim).map((d) => `<tr>
+        <td>${d.rowNumbers.map((n) => n + "行目").join("・")}</td><td>${e(d.orderNumber)}</td><td>${e(d.name)}<br><small>${e(d.asin)}</small></td>
+        <td${d.qtyOk ? "" : ' class="stock-need-update"'}>${d.sheetQty} → ${d.csvQty}</td>
+        <td${d.unitOk ? "" : ' class="stock-need-update"'}>${d.sheetUnits.map(yen).join("・")} → ${d.csvUnits.map(yen).join("・")}</td>
+        <td><small>シート ${yen(d.sheetAmount)} / CSV(割引後) ${yen(d.csvTotal)}</small></td></tr>`).join(""), an.diff.length, lim);
+  const listRows = (list) => list.slice(0, lim).map((d) => `<tr>
+        <td>${d.rowNumber}行目</td><td>${e(d.orderNumber)}</td><td>${e(d.name)}${d.asin ? `<br><small>${e(d.asin)}</small>` : ""}</td>
+        <td>${d.quantity}</td><td>${yen(d.unitPrice)}</td><td>${e(d.reason)}</td></tr>`).join("");
+  const hdr = ["シートの行", "注文番号", "商品", "数量", "単価", "内容"];
+
+  const monthRows = an.monthly.map((m) => `<tr><td>${e(m.month)}</td><td>${m.unregistered}件</td><td>${m.uncertain ? m.uncertain + "件" : ""}</td></tr>`).join("");
+  const unreg = an.unregistered.length + an.uncertain.length === 0 ? `<p class="hint">なし</p>` : `
+    <div class="table-scroll"><table class="record-breakdown-table" id="orderCsvMonthly"><thead><tr><th>年月（日本時間）</th><th>未登録</th><th>要確認</th></tr></thead><tbody>${monthRows}</tbody></table></div>
+    <p class="hint">全${an.unregistered.length + an.uncertain.length}件は画面に並べず、CSVでダウンロードできます。自動では追加しません。「要確認」は、同じ注文にASIN空欄の行が残っていて未登録と断定できない明細です。</p>
+    <button type="button" class="btn" data-action="oh-dl-unregistered">未登録の明細をCSVでダウンロード</button>`;
+
+  const logs = ohLoadLog().filter((l) => l.email === ohState.email).slice(0, 10);
+  const logHtml = logs.length === 0 ? "" : `<details style="margin-top:14px;"><summary style="cursor:pointer;">照合ログ（このアカウントの直近${logs.length}件）</summary>
+    <div class="table-scroll"><table class="record-breakdown-table"><thead><tr><th>日時</th><th>種類</th><th>ファイル</th><th>CSV Closed明細</th><th>突合</th><th>補完</th><th>食い違い</th><th>未登録</th><th>未確定</th><th>シート行数(前→後)</th><th>検証</th></tr></thead><tbody>${
+      logs.map((l) => `<tr><td>${e(new Date(l.at).toLocaleString("ja-JP"))}</td><td>${e(l.type)}</td><td>${e(l.file)}</td><td>${l.csvClosedGroups}</td><td>${l.matched}</td><td>${l.type === "補完実行" ? l.filled + "件実行" : l.planned + "件候補"}</td><td>${l.discrepancies}</td><td>${l.unregistered}</td><td>${l.unconfirmed}</td><td>${l.sheetRowsBefore}→${l.sheetRowsAfter}</td><td>${e(l.verification || "")}</td></tr>`).join("")
+    }</tbody></table></div></details>`;
+
+  el.innerHTML = `${banner}
+    <h3 style="margin-top:14px;">照合ログ</h3>${summary}
+    <h3 style="margin-top:18px;">補完候補（商品名・ASINだけを書き込みます）</h3>
+    <p class="hint">ASIN空欄の行は注文番号＋数量＋単価でCSVのClosed明細と突き合わせ、候補が1つに定まる行だけを載せています。商品名が空欄・「商品名を確認してください」の行は、CSVの商品名で補完します。確認して実行ボタンを押したときだけ書き込みます。</p>
+    ${plan}${executeBtn}<p class="hint" id="orderCsvExecStatus">${e(ohState.execMessage || "")}</p>
+    <h3 style="margin-top:18px;">食い違い（値は変更しません）</h3>
+    <p class="hint">金額(Total Amount)は割引・ポイント適用後の支払額で、単価×数量とずれるため判定には使わず、参考表示だけです。</p>
+    <h4>CSVではキャンセルなのに、シートに行がある（${an.cancelled.length}件）</h4>${ohTable(hdr, listRows(an.cancelled), an.cancelled.length, lim)}
+    <h4>数量・単価がCSVとシートで違う明細（${an.diff.length}件）</h4>${diffHtml}
+    <h4>シートにあるのにCSV(Closed)に無い明細（${an.missing.length}件）</h4>${ohTable(hdr, listRows(an.missing), an.missing.length, lim)}
+    ${an.discrepancyCount > 0 ? `<button type="button" class="btn" data-action="oh-dl-diff">食い違いの全件をCSVでダウンロード</button>` : ""}
+    <h3 style="margin-top:18px;">未登録（CSVにあってシートに無い明細・月別の件数）</h3>${unreg}
+    ${logHtml}`;
+}
+
+/**
+ * 補完の実行。解析後にシートが変わっていないか対象行を読み直して確認し、商品名(B列)とASIN(C列)だけを書き込み、
+ * 書き込み後にシート全体を読み直して「行数が変わらない・補完した行のB・C列以外が変わらない」ことを検証する。
+ */
+async function executeOrderCsvFill() {
+  if (!ohState || ohState.analysis.blocked || ohState.analysis.plan.length === 0) return;
+  if (!googleAccessToken || currentAccountEmail !== ohState.email) { alert("連携中のアカウントが変わっています。もう一度CSVを読み込んでください。"); return; }
+  const token = googleAccessToken, email = ohState.email;
+  const plan = ohState.analysis.plan;
+  if (!confirm(`${plan.length}件の行の商品名・ASINを書き込みます。\n数量・単価・金額・日付など、ほかの値は変更しません。\nよろしいですか？`)) return;
+  const btn = $("orderCsvExecuteBtn");
+  const status = $("orderCsvExecStatus");
+  btn.disabled = true;
+  status.textContent = "書き込み前にシートを確認しています…";
+  try {
+    const before = await fetchRawSheetRows(token, email);
+    const changed = plan.some((p) => {
+      const r = before[p.rowNumber - 2] || [];
+      return (r[7] || "") !== p.orderNumber || (parseFloat(r[3]) || 0) !== p.quantity || (r[1] || "") !== p.curName || (r[2] || "") !== p.curAsin;
+    });
+    if (changed) {
+      status.textContent = "CSVを読み込んだ後にシートの内容が変わっていたため、何も書き込みませんでした。もう一度CSVを読み込んでください。";
+      return;
+    }
+    status.textContent = "書き込み中…";
+    await updatePurchaseRecordFields(plan.map((p) => ({ rowNumber: p.rowNumber, name: p.newName, asin: p.newAsin })), token, email);
+    const after = await fetchRawSheetRows(token, email);
+
+    // 検証: 行数が同じで、補完した行のB・C列以外は1セルも変わっていないこと(B・Cは書き込んだ値になっていること)
+    const target = new Map(plan.map((p) => [p.rowNumber, p]));
+    let unexpected = 0;
+    if (after.length !== before.length) unexpected++;
+    for (let i = 0; i < Math.max(before.length, after.length); i++) {
+      const a = before[i] || [], b = after[i] || [];
+      const p = target.get(i + 2);
+      for (let j = 0; j < 8; j++) {
+        const av = a[j] === undefined ? "" : a[j], bv = b[j] === undefined ? "" : b[j];
+        if (p && j === 1) { if (bv !== p.newName) unexpected++; }
+        else if (p && j === 2) { if (bv !== p.newAsin) unexpected++; }
+        else if (av !== bv) unexpected++;
+      }
+    }
+    const ok = unexpected === 0;
+    ohAddLog({
+      type: "補完実行", at: new Date().toISOString(), email, file: ohState.fileName,
+      csvClosedRows: ohState.analysis.csv.closed, csvClosedGroups: ohState.analysis.csv.closedGroups, matched: ohState.analysis.matched,
+      filled: plan.length, planned: plan.length, discrepancies: ohState.analysis.discrepancyCount, unregistered: ohState.analysis.unregistered.length,
+      uncertain: ohState.analysis.uncertain.length, unconfirmed: ohState.analysis.csv.unconfirmed,
+      sheetRowsBefore: before.length, sheetRowsAfter: after.length, verification: ok ? "OK" : `NG(${unexpected}件)`,
+    });
+    const message = ok
+      ? `${plan.length}件を補完しました。検証OK: シートの行数 ${before.length}→${after.length}、補完した行のB・C列以外に変更はありません。`
+      : `${plan.length}件を書き込みましたが、検証で想定外の差が${unexpected}件ありました。シートの内容を確認してください(行数 ${before.length}→${after.length})。`;
+    // 補完した行はもう補完候補ではないので、同じCSVで解析し直して表示を更新する(結果メッセージは残す)
+    ohState = { ...ohState, analysis: ohAnalyze(ohState.csvRows, recordsFromRawRows(after, email)), raw: after, execMessage: message };
+    renderOrderCsvResult();
+  } catch (e) {
+    status.textContent = "エラー: " + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function attachOrderCsvEvents() {
+  const input = $("orderCsvInput");
+  input.addEventListener("change", () => {
+    const file = input.files && input.files[0];
+    if (file) runOrderCsvAnalysis(file);
+    input.value = ""; // 同じファイルを続けて選び直せるようにする
+  });
+  $("orderCsvResult").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn || !ohState) return;
+    if (btn.dataset.action === "oh-execute") executeOrderCsvFill();
+    else if (btn.dataset.action === "oh-dl-unregistered") ohDownload("注文履歴CSV_未登録の明細.csv", ohUnregisteredCsv(ohState.analysis));
+    else if (btn.dataset.action === "oh-dl-diff") ohDownload("注文履歴CSV_食い違い.csv", ohDiscrepancyCsv(ohState.analysis));
+  });
+  renderOrderCsvAccount();
+}
+
 function init() {
   fillSelect($("category"), CATEGORIES, "label");
   fillSelect($("fbaSizeTier"), FBA_TIERS, "label");
@@ -3307,6 +3798,7 @@ function init() {
   attachHistoryEvents();
   attachImportEvents();
   attachStockEvents();
+  attachOrderCsvEvents();
   renderHistory();
   recalcAndRender();
 

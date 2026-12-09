@@ -372,6 +372,22 @@
     </div>
   </div>
 
+  <!-- ============ 注文履歴CSVの取り込み（Amazon公式 Order_History.csv） ============ -->
+  <div class="card panel--full" id="orderCsvCard">
+    <h2>注文履歴CSVの取り込み（Amazon公式の Order_History.csv）</h2>
+    <p class="hint">Amazonからダウンロードした注文履歴CSV（<code>Order_History.csv</code>）を読み、連携中のアカウントの仕入れ記録と突き合わせます。
+      ASINが空欄の行や商品名が仮の行の補完候補と、CSVとの食い違い・未登録の明細を一覧にします。補完は、確認して実行ボタンを押したときだけ、商品名とASINの2列だけを書き込みます
+      （数量・単価・金額などの値は変更しません。行の追加・削除もしません）。CSVはこのブラウザ内でのみ処理し、外部へは送信しません。</p>
+    <p class="hint" id="orderCsvAccount"></p>
+    <div class="stock-actions">
+      <label class="btn btn--primary stock-file-label">注文履歴CSVを選んで突き合わせる
+        <input type="file" id="orderCsvInput" accept=".csv" hidden>
+      </label>
+    </div>
+    <p class="hint" id="orderCsvStatus"></p>
+    <div id="orderCsvResult"></div>
+  </div>
+
   <!-- ============ 在庫リセット判定（プライスターのCSV） ============ -->
   <div class="card panel--full" id="stockResetCard">
     <h2>在庫リセット判定（プライスターCSV）</h2>
