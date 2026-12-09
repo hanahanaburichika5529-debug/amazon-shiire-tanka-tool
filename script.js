@@ -3350,10 +3350,12 @@ function ohParseOrderHistory(rows) {
  * CSVの明細(csvRows)と、連携中アカウントのシートの記録(records)を突き合わせる。純粋な関数。
  * - CSVは Closed だけを正データとし、「注文番号+ASIN」で束ねて数量は合計する(分割発送で同じASINが複数行になるため)。
  *   Cancelled は補完に使わない。Authorized/保留は未確定として件数だけ数える。
- * - 補完: シートのASIN空欄の行は、CSVのClosed行と「注文番号+数量+単価」で突き合わせ、候補のASINが1つに
+ * - 補完: シートのASIN空欄の行は、CSVのClosed行と「注文番号+数量」で突き合わせ、候補のASINが1つに
  *   定まる場合だけ補完候補にする(割れる場合は食い違いへ)。商品名が空欄/仮の名前の行は商品名を補完候補にする。
- * - 食い違い: 数量・単価が違う明細(diff) / CSVではキャンセルなのにシートに行がある(cancelled) /
- *   シートにあるのにCSV(Closed)に無い(missing)。値は変更しない。
+ *   単価は突合条件に含めない(シートの単価は割引・ポイント適用後、CSVのUnit Priceは適用前のことが多く、
+ *   単価まで一致を求めるとほぼ全件が候補から外れるため)。単価の差は補完できるかに影響させず、参考表示する。
+ * - 食い違い: 数量が違う明細(diff) / CSVではキャンセルなのにシートに行がある(cancelled) /
+ *   シートにあるのにCSV(Closed)に無い(missing)。値は変更しない。数量が一致し単価だけ違う行は食い違いに数えない。
  * - 未登録: CSV(Closed)にあるのにシートに無い明細。同じ注文にASIN空欄の未突合の行がある場合は断定できないので「要確認」。
  */
 function ohAnalyze(csvRows, records) {
@@ -3404,10 +3406,12 @@ function ohAnalyze(csvRows, records) {
   const addPlan = (rec, patch) => {
     const p = plan.get(rec.rowNumber) || {
       rowNumber: rec.rowNumber, orderNumber: rec.orderNumber, quantity: rec.quantity, unitPrice: rec.unitPrice,
-      curName: rec.name, curAsin: rec.asin, newName: rec.name, newAsin: rec.asin, fills: [],
+      curName: rec.name, curAsin: rec.asin, newName: rec.name, newAsin: rec.asin, fills: [], csvUnits: null, unitDiff: false,
     };
     if (patch.asin && !p.fills.includes("asin")) { p.newAsin = patch.asin; p.fills.push("asin"); }
     if (patch.name && !p.fills.includes("name")) { p.newName = patch.name; p.fills.push("name"); }
+    // 単価の差は補完できるかに影響させず、参考表示するための情報(CSVの単価と、シートの単価がCSVのどれとも違うか)
+    if (patch.csvUnits && !p.csvUnits) { p.csvUnits = patch.csvUnits; p.unitDiff = !unitMatches(patch.csvUnits, rec.unitPrice); }
     plan.set(rec.rowNumber, p);
   };
   const base = (rec) => ({ rowNumber: rec.rowNumber, orderNumber: rec.orderNumber, asin: rec.asin, name: rec.name, quantity: rec.quantity, unitPrice: rec.unitPrice, amount: rec.amount, date: rec.date });
@@ -3423,7 +3427,7 @@ function ohAnalyze(csvRows, records) {
     if (extraReason) reason = extraReason;
     else if (rec.asin && unconfirmedKeys.has(order + "|" + rec.asin)) reason = "CSVでは未確定(Authorized・保留)の注文です";
     else if (!hasClosed && unconfirmedOrders.has(order)) reason = "CSVでは未確定(Authorized・保留)の注文です";
-    else if (hasClosed) reason = rec.asin ? "この注文のCSV(Closed)に、この商品(ASIN)が無い" : "数量・単価が一致するCSV(Closed)の明細が無い";
+    else if (hasClosed) reason = rec.asin ? "この注文のCSV(Closed)に、この商品(ASIN)が無い" : "数量が一致するCSV(Closed)の明細が無い";
     else if (!csvOrders.has(order)) reason = outOfRange(rec) ? "CSVの期間より前の注文です(期間外の可能性)" : "この注文がCSVに無い";
     else reason = "CSV(Closed)に無い";
     missing.push({ ...base(rec), reason });
@@ -3439,38 +3443,39 @@ function ohAnalyze(csvRows, records) {
     const sheetQty = rows.reduce((n, r) => n + r.quantity, 0);
     const sheetUnits = [];
     rows.forEach((r) => { if (!sheetUnits.some((u) => unitKey(u) === unitKey(r.unitPrice))) sheetUnits.push(r.unitPrice); });
-    const qtyOk = Math.abs(sheetQty - g.qty) < 1e-6;
-    const unitOk = sheetUnits.every((u) => unitMatches(g.units, u));
-    if (!qtyOk || !unitOk) {
+    // 食い違いに数えるのは数量の違いだけ。単価だけの違い(割引・ポイント適用後の単価とCSVの適用前の単価など)は
+    // 食い違いにしない。単価・金額は参考として併記する。
+    if (Math.abs(sheetQty - g.qty) >= 1e-6) {
       diff.push({
         orderNumber: rows[0].orderNumber, asin: rows[0].asin, name: rows[0].name, rowNumbers: rows.map((r) => r.rowNumber),
         sheetQty, csvQty: g.qty, sheetUnits, csvUnits: g.units,
         sheetAmount: rows.reduce((n, r) => n + r.amount, 0), csvTotal: g.total, // 金額は参考表示のみ(判定に使わない)
-        qtyOk, unitOk,
       });
     }
     // 商品名が空欄・仮の名前の行は、CSVの商品名を補完候補にする
-    if (g.name) rows.forEach((r) => { if (blankName(r.name)) addPlan(r, { name: g.name }); });
+    if (g.name) rows.forEach((r) => { if (blankName(r.name)) addPlan(r, { name: g.name, csvUnits: g.units }); });
   });
 
-  // --- ASINが空欄の行: 注文番号+数量+単価でCSV(Closed)と突き合わせ、候補のASINが1つに定まるときだけ補完候補
+  // --- ASINが空欄の行: 注文番号+数量でCSV(Closed)と突き合わせ、候補のASINが1つに定まるときだけ補完候補
+  // (単価は突合条件に含めない。単価の差は補完候補の一覧に参考として併記する)
   const blankRows = sheetRows.filter((r) => !r.asin);
-  const sigOf = (r) => r.orderNumber + "|" + Math.round(r.quantity * 1000) + "|" + Math.round(r.unitPrice);
+  const sigOf = (r) => r.orderNumber + "|" + Math.round(r.quantity * 1000);
   const blankBySig = new Map();
   blankRows.forEach((r) => pushTo(blankBySig, sigOf(r), r));
   const unresolvedBlankOrders = new Set();
   blankRows.forEach((r) => {
-    const cand = new Map(); // ASIN -> { rowMatches, viaGroup }
-    const note = (asin, viaGroup) => {
-      const c = cand.get(asin) || { rowMatches: 0, viaGroup: false };
+    const cand = new Map(); // ASIN -> { rowMatches, viaGroup, units }
+    const note = (asin, viaGroup, units) => {
+      const c = cand.get(asin) || { rowMatches: 0, viaGroup: false, units: [] };
       if (viaGroup) c.viaGroup = true; else c.rowMatches++;
+      units.forEach((u) => { if (!c.units.some((x) => unitKey(x) === unitKey(u))) c.units.push(u); });
       cand.set(asin, c);
     };
     (closedRowsByOrder.get(r.orderNumber) || []).forEach((cr) => {
-      if (Math.abs(cr.qty - r.quantity) < 1e-6 && Math.abs(cr.unitPrice - r.unitPrice) < 1) note(cr.asin, false);
+      if (Math.abs(cr.qty - r.quantity) < 1e-6) note(cr.asin, false, [cr.unitPrice]);
     });
     (closedGroupsByOrder.get(r.orderNumber) || []).forEach((g) => {
-      if (g.rows > 1 && Math.abs(g.qty - r.quantity) < 1e-6 && unitMatches(g.units, r.unitPrice)) note(g.asin, true); // 分割行の合計と一致
+      if (g.rows > 1 && Math.abs(g.qty - r.quantity) < 1e-6) note(g.asin, true, g.units); // 分割行の合計と一致
     });
     const asins = Array.from(cand.keys());
     if (asins.length === 0) { unresolvedBlankOrders.add(r.orderNumber); reportAbsent(r); return; }
@@ -3484,12 +3489,12 @@ function ohAnalyze(csvRows, records) {
     const available = Math.max(c.rowMatches, c.viaGroup ? 1 : 0);
     if (blankBySig.get(sigOf(r)).length > available) {
       unresolvedBlankOrders.add(r.orderNumber);
-      reportAbsent(r, "同じ内容(注文・数量・単価)の行が、CSVの明細より多いため補完しません");
+      reportAbsent(r, "同じ内容(注文・数量)の行が、CSVの明細より多いため補完しません");
       return;
     }
     const g = closedGroups.get(r.orderNumber + "|" + asin);
     matchedKeys.add(r.orderNumber + "|" + asin);
-    addPlan(r, { asin, name: blankName(r.name) && g && g.name ? g.name : "" });
+    addPlan(r, { asin, name: blankName(r.name) && g && g.name ? g.name : "", csvUnits: c.units });
   });
 
   // --- 未登録: CSV(Closed)にあるのにシートに無い明細
@@ -3552,7 +3557,7 @@ function ohUnregisteredCsv(an) {
 
 function ohDiscrepancyCsv(an) {
   const rows = [
-    ...an.diff.map((d) => ["数量・単価の違い", d.rowNumbers.join(" "), d.orderNumber, d.asin, d.name, "シート数量" + d.sheetQty + " / CSV数量" + d.csvQty + " / シート単価" + d.sheetUnits.join("・") + " / CSV単価" + d.csvUnits.join("・"), d.sheetAmount, d.csvTotal]),
+    ...an.diff.map((d) => ["数量の違い", d.rowNumbers.join(" "), d.orderNumber, d.asin, d.name, "シート数量" + d.sheetQty + " / CSV数量" + d.csvQty + " (参考: シート単価" + d.sheetUnits.join("・") + " / CSV単価" + d.csvUnits.join("・") + ")", d.sheetAmount, d.csvTotal]),
     ...an.cancelled.map((d) => ["CSVではキャンセル", d.rowNumber, d.orderNumber, d.asin, d.name, d.reason, d.amount, ""]),
     ...an.missing.map((d) => ["CSV(Closed)に無い", d.rowNumber, d.orderNumber, d.asin, d.name, d.reason, d.amount, ""]),
   ];
@@ -3638,16 +3643,17 @@ function renderOrderCsvResult() {
       <tr><th>CSVのClosed明細（注文+ASINで束ねた件数 / 行数）</th><td id="ohClosedGroups">${an.csv.closedGroups}件 / ${an.csv.closed}行</td></tr>
       <tr><th>突合できた件数</th><td id="ohMatched">${an.matched}件</td></tr>
       <tr><th>補完候補</th><td id="ohPlanned">${an.plan.length}件</td></tr>
-      <tr><th>食い違い</th><td id="ohDiscrepancies">${an.discrepancyCount}件（数量・単価の違い ${an.diff.length} / CSVではキャンセル ${an.cancelled.length} / CSVに無い ${an.missing.length}）</td></tr>
+      <tr><th>食い違い</th><td id="ohDiscrepancies">${an.discrepancyCount}件（数量の違い ${an.diff.length} / CSVではキャンセル ${an.cancelled.length} / CSVに無い ${an.missing.length}）</td></tr>
       <tr><th>未登録（CSVにあってシートに無い）</th><td id="ohUnregistered">${an.unregistered.length}件${an.uncertain.length ? `（ほかに要確認 ${an.uncertain.length}件）` : ""}</td></tr>
       <tr><th>未確定（Authorized・保留）／ キャンセル(Cancelled)</th><td id="ohUnconfirmed">${an.csv.unconfirmed}件（補完には使いません） ／ ${an.csv.cancelled}行</td></tr>
       <tr><th>シートの行数</th><td id="ohSheetRows">${ohState.raw.length}行</td></tr>
     </tbody></table></div>`;
 
   const plan = an.plan.length === 0 ? `<p class="hint">補完できる行はありません。</p>` : ohTable(
-    ["シートの行", "注文番号", "数量", "単価", "ASIN", "商品名"],
+    ["シートの行", "注文番号", "数量", "単価(参考)", "ASIN", "商品名"],
     an.plan.slice(0, lim).map((p) => `<tr data-plan-row="${p.rowNumber}">
-        <td>${p.rowNumber}行目</td><td>${e(p.orderNumber)}</td><td>${p.quantity}</td><td>${yen(p.unitPrice)}</td>
+        <td>${p.rowNumber}行目</td><td>${e(p.orderNumber)}</td><td>${p.quantity}</td>
+        <td${p.unitDiff ? ' data-unit-diff="1"' : ""}>${p.unitDiff ? `<small>シート ${yen(p.unitPrice)} ／ CSV ${p.csvUnits.map(yen).join("・")}</small>` : yen(p.unitPrice)}</td>
         <td>${p.fills.includes("asin") ? `<strong>${e(p.newAsin)}</strong>（空欄→補完）` : e(p.curAsin)}</td>
         <td>${p.fills.includes("name") ? `<strong>${e(p.newName)}</strong><br><small>現在: ${e(p.curName || "(空欄)")}</small>` : e(p.curName)}</td>
       </tr>`).join(""), an.plan.length, lim);
@@ -3656,11 +3662,11 @@ function renderOrderCsvResult() {
     : "";
 
   const diffHtml = ohTable(
-    ["シートの行", "注文番号", "商品", "数量(シート→CSV)", "単価(シート→CSV)", "金額(参考)"],
+    ["シートの行", "注文番号", "商品", "数量(シート→CSV)", "単価(参考)", "金額(参考)"],
     an.diff.slice(0, lim).map((d) => `<tr>
         <td>${d.rowNumbers.map((n) => n + "行目").join("・")}</td><td>${e(d.orderNumber)}</td><td>${e(d.name)}<br><small>${e(d.asin)}</small></td>
-        <td${d.qtyOk ? "" : ' class="stock-need-update"'}>${d.sheetQty} → ${d.csvQty}</td>
-        <td${d.unitOk ? "" : ' class="stock-need-update"'}>${d.sheetUnits.map(yen).join("・")} → ${d.csvUnits.map(yen).join("・")}</td>
+        <td class="stock-need-update">${d.sheetQty} → ${d.csvQty}</td>
+        <td><small>シート ${d.sheetUnits.map(yen).join("・")} ／ CSV ${d.csvUnits.map(yen).join("・")}</small></td>
         <td><small>シート ${yen(d.sheetAmount)} / CSV(割引後) ${yen(d.csvTotal)}</small></td></tr>`).join(""), an.diff.length, lim);
   const listRows = (list) => list.slice(0, lim).map((d) => `<tr>
         <td>${d.rowNumber}行目</td><td>${e(d.orderNumber)}</td><td>${e(d.name)}${d.asin ? `<br><small>${e(d.asin)}</small>` : ""}</td>
@@ -3682,12 +3688,12 @@ function renderOrderCsvResult() {
   el.innerHTML = `${banner}
     <h3 style="margin-top:14px;">照合ログ</h3>${summary}
     <h3 style="margin-top:18px;">補完候補（商品名・ASINだけを書き込みます）</h3>
-    <p class="hint">ASIN空欄の行は注文番号＋数量＋単価でCSVのClosed明細と突き合わせ、候補が1つに定まる行だけを載せています。商品名が空欄・「商品名を確認してください」の行は、CSVの商品名で補完します。確認して実行ボタンを押したときだけ書き込みます。</p>
+    <p class="hint">ASIN空欄の行は注文番号＋数量でCSVのClosed明細と突き合わせ、候補が1つに定まる行だけを載せています。単価はシートが割引・ポイント適用後、CSVが適用前の金額のことが多いため、補完できるかには影響させず、違いがある行だけ参考として併記しています。商品名が空欄・「商品名を確認してください」の行は、CSVの商品名で補完します。確認して実行ボタンを押したときだけ書き込みます。</p>
     ${plan}${executeBtn}<p class="hint" id="orderCsvExecStatus">${e(ohState.execMessage || "")}</p>
     <h3 style="margin-top:18px;">食い違い（値は変更しません）</h3>
-    <p class="hint">金額(Total Amount)は割引・ポイント適用後の支払額で、単価×数量とずれるため判定には使わず、参考表示だけです。</p>
+    <p class="hint">食い違いに数えるのは数量の違い・キャンセル・CSVに無い明細です。単価だけの違いと、金額(Total Amount・割引後の支払額)は、判定には使わず参考表示だけです。</p>
     <h4>CSVではキャンセルなのに、シートに行がある（${an.cancelled.length}件）</h4>${ohTable(hdr, listRows(an.cancelled), an.cancelled.length, lim)}
-    <h4>数量・単価がCSVとシートで違う明細（${an.diff.length}件）</h4>${diffHtml}
+    <h4>数量がCSVとシートで違う明細（${an.diff.length}件）</h4>${diffHtml}
     <h4>シートにあるのにCSV(Closed)に無い明細（${an.missing.length}件）</h4>${ohTable(hdr, listRows(an.missing), an.missing.length, lim)}
     ${an.discrepancyCount > 0 ? `<button type="button" class="btn" data-action="oh-dl-diff">食い違いの全件をCSVでダウンロード</button>` : ""}
     <h3 style="margin-top:18px;">未登録（CSVにあってシートに無い明細・月別の件数）</h3>${unreg}
